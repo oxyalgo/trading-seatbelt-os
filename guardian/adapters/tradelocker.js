@@ -71,9 +71,18 @@ function makeTradeLockerReader(acct) {
       await ensureAuth();
       return await tlGetAccountStatus(token, accNum, accountId);
     } catch (e) {
-      // token likely expired — force a fresh login next tick
-      token = null;
-      throw e;
+      token = null; // force a fresh login
+      // A failed login or a network error: leave it to the next tick.
+      if (!/state failed \(401\)/.test(e.message)) throw e;
+      // The token expired (about once an hour): log in again and read once more in this
+      // same tick, so no reading is missed.
+      try {
+        await ensureAuth();
+        return await tlGetAccountStatus(token, accNum, accountId);
+      } catch (e2) {
+        token = null;
+        throw e2;
+      }
     }
   };
 }
