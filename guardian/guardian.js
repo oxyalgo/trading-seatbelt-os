@@ -35,6 +35,26 @@ function saveState(s) {
   try { fs.writeFileSync(STATE_FILE, JSON.stringify(s, null, 2)); } catch { /* best effort */ }
 }
 
+/* Secrets live in guardian/.env (root-only, git-ignored), not in config.json (2026-11-26).
+   GUARDIAN_TL_PASSWORD is the TradeLocker password; GUARDIAN_TG_TOKEN the Telegram bot token.
+   A value still written in config.json wins, so an old config keeps working. */
+function loadEnv(file = path.join(__dirname, ".env")) {
+  const out = {};
+  try {
+    for (const line of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
+      const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
+      if (m) out[m[1]] = m[2].replace(/^["']|["']$/g, "");
+    }
+  } catch { /* no .env: config.json must carry the values */ }
+  return out;
+}
+function withSecrets(account, env = loadEnv()) {
+  const a = { ...account };
+  if (a.tradelocker) a.tradelocker = { ...a.tradelocker, password: a.tradelocker.password || env.GUARDIAN_TL_PASSWORD };
+  if (a.telegram) a.telegram = { ...a.telegram, token: a.telegram.token || env.GUARDIAN_TG_TOKEN };
+  return a;
+}
+
 function buildReader(account) {
   if (account.broker === "tradelocker") return makeTradeLockerReader(account.tradelocker);
   if (account.broker === "simulator") return makeSimulatorReader(account.steps || []);
@@ -59,14 +79,20 @@ async function tickAccount(account, reader, state, now = new Date()) {
     st.dayStartEquity = status.equity; // baseline for daily-loss math
     st.lastLevel = "SAFE";
     st.lastAlertTs = 0;
+    // EMPTY (owner, 2026-11-26: "the accounts are empty ... I keep getting an alert"): an account that STARTS the
+    // day under its minimum balance has nothing left to protect. It stays quiet the whole session; the day it
+    // actually drops under the line is still alerted, once.
+    st.emptyAtStart = Number.isFinite(policy.minAccountBalance) && status.equity < policy.minAccountBalance;
   }
 
   const result = evaluateAccount({ status, policy, dayStartEquity: st.dayStartEquity });
   const escalated = RANK[result.level] > RANK[st.lastLevel];
-  const reNudge = (result.level === "DANGER" || result.level === "BREACH") && now.getTime() - st.lastAlertTs > REALERT_MS;
+  // A BREACH is said once: the rule is already broken, so repeating it every 15 minutes only nags. DANGER (still
+  // savable) keeps its reminder.
+  const reNudge = result.level === "DANGER" && now.getTime() - st.lastAlertTs > REALERT_MS;
 
   let alerted = false;
-  if (result.level !== "SAFE" && (escalated || reNudge) && account.telegram) {
+  if (result.level !== "SAFE" && !st.emptyAtStart && (escalated || reNudge) && account.telegram) {
     const header = `🦺 OXY Account Guardian — ${account.label} (${policy.firm})`;
     const foot = `Equity ${money(result.metrics.equity)} · today ${result.metrics.dailyPnl >= 0 ? "+" : ""}${money(result.metrics.dailyPnl)}`;
     const text = [header, "", ...result.alerts, "", foot].join("\n");
@@ -87,7 +113,9 @@ function loadConfig() {
 }
 
 async function runForever() {
-  const config = loadConfig();
+  const raw = loadConfig();
+  const env = loadEnv();
+  const config = { ...raw, accounts: raw.accounts.map((a) => withSecrets(a, env)) };
   const readers = new Map(config.accounts.map((a) => [a.label, buildReader(a)]));
   const pollMs = (config.pollSeconds || 60) * 1000;
   console.log(`[guardian] watching ${config.accounts.length} account(s), every ${pollMs / 1000}s`);
@@ -116,7 +144,7 @@ async function runForever() {
   setInterval(tick, pollMs);
 }
 
-module.exports = { tickAccount, buildReader, sessionKey, evaluateAccount };
+module.exports = { tickAccount, buildReader, sessionKey, evaluateAccount, withSecrets, loadEnv };
 
 if (require.main === module) {
   runForever().catch((e) => { console.error(e); process.exit(1); });
